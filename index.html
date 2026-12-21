@@ -180,9 +180,21 @@
     }
     return loadOracleChainFull();
   }
+  // 回退/远端链保护：本机已有链时，只接受高度不低于本机、且在本机链尖高度上哈希一致（历史不冲突）的链；本机为空才无条件接受（之后仍要过 verifyChain）。
+  function remoteChainAcceptable(remote){
+    if(!Array.isArray(remote)||!remote.length)return false;
+    const local=Array.isArray(state.chain)?state.chain:[];
+    if(!local.length)return true;
+    const localTip=local.at(-1),remoteTip=remote.at(-1);
+    if(!localTip||!remoteTip||!Number.isFinite(localTip.index)||!Number.isFinite(remoteTip.index))return false;
+    if(remoteTip.index<localTip.index)return false;
+    const anchor=remote.find(b=>b&&b.index===localTip.index);
+    return !!anchor&&anchor.hash===localTip.hash;
+  }
   async function loadOracleChainFull(){
     if(typeof setStatus==='function')setStatus(false,'正在加载 Oracle MMC 共享节点…','读取主链并验证哈希');
     const body=await oracle('/api/chain'); const full=Array.isArray(body.chain)?body.chain:[]; if(!full.length)throw Error('Oracle MMC 共享节点返回空主链');
+    if(!remoteChainAcceptable(full))throw Error('服务器链低于本机链或与本机历史冲突，已保留本机链');
     const previous=state.chain; state.chain=full; state.pending=Array.isArray(body.pending)?body.pending:[];
     try{await verifyChain();reconcilePending();state.sharedSource='oracle:140.84.172.101';const checked=state.chain.at(-1);state.verifiedHeight=checked.index;state.verifiedHash=checked.hash;return true}catch(e){state.chain=previous;throw Error('Oracle 共享主链验证失败：'+e.message)}
   }
@@ -195,12 +207,13 @@
   async function boot(){
     try{const noble=await import('./vendor/ml-dsa.js'); pqc={ml_dsa44:noble.ml_dsa44};
       const local=await loadPersistedState(); if(local)state=local; state.archived=state.archived||{};
-      let loaded=false;
+      let loaded=false,offlineLocal=false;
       try{loaded=await loadOracleChain()}catch(e){console.warn('Oracle 主链加载失败，尝试 GitHub 备份',e)}
-      if(!loaded){const sharedResponse=await fetch(SHARED_CHAIN_URL+'?t='+Date.now(),{cache:'no-store'}); if(sharedResponse.ok){const shared=await sharedResponse.json(); if(Array.isArray(shared.chain)&&shared.chain.length){state.chain=shared.chain; reconcilePending(); state.sharedSource='github:chain.json'; loaded=true;}}}
+      if(!loaded){try{const sharedResponse=await fetch(SHARED_CHAIN_URL+'?t='+Date.now(),{cache:'no-store'}); if(sharedResponse.ok){const shared=await sharedResponse.json(); if(remoteChainAcceptable(shared.chain)){state.chain=shared.chain; reconcilePending(); state.sharedSource='github:chain.json'; loaded=true;}else if(Array.isArray(state.chain)&&state.chain.length){offlineLocal=true;console.warn('GitHub 回退链低于本机链或与本机历史冲突，已保留本机链')}}}catch(e){console.warn('GitHub 回退加载失败',e);if(Array.isArray(state.chain)&&state.chain.length)offlineLocal=true}}
+      if(!loaded&&Array.isArray(state.chain)&&state.chain.length)offlineLocal=true;
       for(const id of Object.values(state.identities||{})){if(id.publicKey&&!id.shortAddress)id.shortAddress=await address(id.publicKey)}
       if(!state.chain?.length)state.chain=[await makeGenesis()];
-      const tip=state.chain.at(-1); const cachedVerified=state.verifiedHeight===tip.index&&state.verifiedHash===tip.hash; const check=cachedVerified?{ok:true}:{ok:await verifyChain().then(()=>true).catch(e=>{throw e})}; if(!check.ok)throw Error('链初始化失败'); state.verifiedHeight=tip.index;state.verifiedHash=tip.hash; save(); render(); setStatus(true,'MMC 共享链完整性 ✓',`${state.sharedSource&&state.sharedSource.startsWith('oracle:')?'Oracle':'GitHub'} · ${state.chain.length-1} 个区块${cachedVerified?' · 本地验证缓存':''}`); subscribeOracle(); refreshMiningStatus();
+      const tip=state.chain.at(-1); const cachedVerified=state.verifiedHeight===tip.index&&state.verifiedHash===tip.hash; const check=cachedVerified?{ok:true}:{ok:await verifyChain().then(()=>true).catch(e=>{throw e})}; if(!check.ok)throw Error('链初始化失败'); state.verifiedHeight=tip.index;state.verifiedHash=tip.hash; save(); render(); setStatus(true,'MMC 共享链完整性 ✓',`${offlineLocal?'服务器暂时连不上，正在显示本机上次同步的链':state.sharedSource&&state.sharedSource.startsWith('oracle:')?'Oracle':'GitHub'} · ${state.chain.length-1} 个区块${cachedVerified?' · 本地验证缓存':''}`); subscribeOracle(); refreshMiningStatus();
     }catch(e){console.error(e);setStatus(false,'MMC 共享链加载失败：'+e.message,'请检查 Oracle MMC 共享节点或导入备份');render();}
   }
   function updateSyncProgress(done,total){const box=$('syncProgress'),fill=$('syncProgressFill'),label=$('syncProgressLabel');if(!box)return;box.classList.remove('hidden');const known=Number.isFinite(total)&&total>0;const pct=known?Math.min(100,Math.round(done*100/total)):0;fill.style.width=pct+'%';label.textContent=known?`${done} / ${total} 个区块（${pct}%）`:`已同步 ${done} 个区块`}
